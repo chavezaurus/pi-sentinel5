@@ -1,0 +1,7 @@
+[Unit]
+Description=Check Tailscale connectivity and repair it if lost
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tailscale-watchdog.sh
