@@ -7,6 +7,7 @@ import json
 import mmap
 import os
 import select
+import subprocess
 import sys
 import traceback
 from dataclasses import asdict, dataclass
@@ -151,10 +152,136 @@ class Archiver:
             self.text_file.write(f"{timestamp} {size:7} \n")
 
 
+def openCamera(device):
+    NUM_BUFFERS = 4
+
+    fd = os.open(device, os.O_RDWR, 0)
+    buffers = []
+    try:
+        # -----------------------------
+        # Set format
+        # -----------------------------
+        fmt = v4l2.v4l2_format()
+        fmt.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
+        fmt.fmt.pix.width = FULL_WIDTH
+        fmt.fmt.pix.height = FULL_HEIGHT
+        fmt.fmt.pix.pixelformat = v4l2.V4L2_PIX_FMT_H264
+        fmt.fmt.pix.field = v4l2.V4L2_FIELD_NONE
+
+        fcntl.ioctl(fd, v4l2.VIDIOC_S_FMT, fmt)
+
+        # -----------------------------
+        # Request buffers
+        # -----------------------------
+        req = v4l2.v4l2_requestbuffers()
+        req.count = NUM_BUFFERS
+        req.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
+        req.memory = v4l2.V4L2_MEMORY_MMAP
+
+        fcntl.ioctl(fd, v4l2.VIDIOC_REQBUFS, req)
+
+        # -----------------------------
+        # Map buffers
+        # -----------------------------
+        for i in range(req.count):
+            buf = v4l2.v4l2_buffer()
+            buf.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
+            buf.memory = v4l2.V4L2_MEMORY_MMAP
+            buf.index = i
+
+            fcntl.ioctl(fd, v4l2.VIDIOC_QUERYBUF, buf)
+
+            mm = mmap.mmap(
+                fd,
+                buf.length,
+                mmap.MAP_SHARED,
+                mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=buf.m.offset,
+            )
+
+            buffers.append((mm, buf.length))
+
+            # queue buffer
+            fcntl.ioctl(fd, v4l2.VIDIOC_QBUF, buf)
+
+        # -----------------------------
+        # Start streaming
+        # -----------------------------
+        buf_type = ctypes.c_int(v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+        fcntl.ioctl(fd, v4l2.VIDIOC_STREAMON, buf_type)
+    except OSError:
+        closeCamera(fd, buffers, restore_exposure=False)
+        raise
+
+    return fd, buffers
+
+
+def closeCamera(fd, buffers, restore_exposure):
+    # Cleanup must not prevent the stop sentinel from reaching the decoder
+    try:
+        buf_type = ctypes.c_int(v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+        fcntl.ioctl(fd, v4l2.VIDIOC_STREAMOFF, buf_type)
+        logger.info("Stream off")
+
+        if restore_exposure:
+            ctrl = v4l2.v4l2_control()
+            ctrl.id = v4l2.V4L2_CID_EXPOSURE_AUTO
+            ctrl.value = 3  # V4L2_EXPOSURE_APERTURE_PRIORITY — restore auto on exit
+            fcntl.ioctl(fd, v4l2.VIDIOC_S_CTRL, ctrl)
+    except OSError as e:
+        logger.error(f"Camera cleanup failed: {e}")
+    finally:
+        for mm, _ in buffers:
+            try:
+                mm.close()
+            except (BufferError, ValueError) as e:
+                logger.error(f"Failed to unmap camera buffer: {e}")
+        os.close(fd)
+
+
+def logStallSnapshot(device):
+    # Record USB, driver and power state at the moment of a stall, before the
+    # camera is closed (closing and reopening resets the driver counters).
+    def capture(cmd):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+            return (out.stdout or out.stderr).strip()
+        except Exception as e:
+            return f"unavailable: {e}"
+
+    try:
+        usb_dev = Path(f"/sys/class/video4linux/{Path(device).name}/device").resolve().parent
+        power = " ".join(
+            f"{name}={(usb_dev / 'power' / name).read_text().strip()}"
+            for name in ("control", "runtime_status")
+        )
+        logger.warning(f"Stall snapshot: usb {usb_dev.name} {power}")
+    except Exception as e:
+        logger.warning(f"Stall snapshot: usb state unavailable: {e}")
+
+    # debugfs is root-only; needs passwordless sudo
+    stats = capture(
+        ["sudo", "-n", "sh", "-c", "cat /sys/kernel/debug/usb/uvcvideo/*/stats"]
+    )
+    # Skip the all-zero block of the camera's idle stream interface
+    lines = stats.splitlines()
+    blocks = [lines[i : i + 8] for i in range(0, len(lines), 8)]
+    active = [b for b in blocks if not b[0].replace(" ", "").endswith("frames:0")]
+    for block in active or blocks[:1]:
+        logger.warning("Stall snapshot: uvc " + " | ".join(" ".join(l.split()) for l in block))
+
+    throttled = capture(["vcgencmd", "get_throttled"])
+    temp = capture(["vcgencmd", "measure_temp"])
+    logger.warning(f"Stall snapshot: pi {throttled} {temp}")
+
+    for line in capture(["dmesg", "-T"]).splitlines()[-5:]:
+        logger.warning(f"Stall snapshot: dmesg {line}")
+
+
 def captureProcess(shm, stop_camera, send):
     logger.info("Camera capture started")
 
-    NUM_BUFFERS = 4
+    RETRY_DELAY = 5.0  # seconds between attempts to reopen a stalled camera
 
     archive = None
     state = get_detector_state()
@@ -162,133 +289,97 @@ def captureProcess(shm, stop_camera, send):
     if state.archivePath.lower() != "none":
         archive = Archiver(state.archivePath)
 
-    fd = os.open(device, os.O_RDWR, 0)
-
-    # -----------------------------
-    # Set format
-    # -----------------------------
-    fmt = v4l2.v4l2_format()
-    fmt.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
-    fmt.fmt.pix.width = FULL_WIDTH
-    fmt.fmt.pix.height = FULL_HEIGHT
-    fmt.fmt.pix.pixelformat = v4l2.V4L2_PIX_FMT_H264
-    fmt.fmt.pix.field = v4l2.V4L2_FIELD_NONE
-
-    fcntl.ioctl(fd, v4l2.VIDIOC_S_FMT, fmt)
-
-    # -----------------------------
-    # Request buffers
-    # -----------------------------
-    req = v4l2.v4l2_requestbuffers()
-    req.count = NUM_BUFFERS
-    req.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
-    req.memory = v4l2.V4L2_MEMORY_MMAP
-
-    fcntl.ioctl(fd, v4l2.VIDIOC_REQBUFS, req)
-
-    # -----------------------------
-    # Map buffers
-    # -----------------------------
-    buffers = []
-    for i in range(req.count):
-        buf = v4l2.v4l2_buffer()
-        buf.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
-        buf.memory = v4l2.V4L2_MEMORY_MMAP
-        buf.index = i
-
-        fcntl.ioctl(fd, v4l2.VIDIOC_QUERYBUF, buf)
-
-        mm = mmap.mmap(
-            fd,
-            buf.length,
-            mmap.MAP_SHARED,
-            mmap.PROT_READ | mmap.PROT_WRITE,
-            offset=buf.m.offset,
-        )
-
-        buffers.append((mm, buf.length))
-
-        # queue buffer
-        fcntl.ioctl(fd, v4l2.VIDIOC_QBUF, buf)
-
-    # -----------------------------
-    # Start streaming
-    # -----------------------------
-    buf_type = ctypes.c_int(v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE)
-    fcntl.ioctl(fd, v4l2.VIDIOC_STREAMON, buf_type)
-
-    # -----------------------------
-    # Capture loop
-    # -----------------------------
-
     shm_buf: memoryview = shm.buf  # type: ignore[assignment]  # buf is non-None right after creation
     frame_count = 0
     offset = 0
+    open_failures = 0
+    pipe_ok = True
     stop_camera.clear()
-    while not stop_camera.is_set():
-        available = select.select([fd], [], [], 1.0)
-        if not available[0]:
-            # logger.info("No available camera buffers")
-            break
-
-        buf = v4l2.v4l2_buffer()
-        buf.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
-        buf.memory = v4l2.V4L2_MEMORY_MMAP
-
-        # dequeue
+    while pipe_ok and not stop_camera.is_set():
         try:
-            fcntl.ioctl(fd, v4l2.VIDIOC_DQBUF, buf)
-        except Exception as e:
-            logger.error(f"Failed to dequeue buffer: {e}")
-            break
-
-        mm, _ = buffers[buf.index]
-        n = buf.bytesused
-        if n == 0:
-            logger.info("Empty buffer received")
+            fd, buffers = openCamera(device)
+        except OSError as e:
+            # Log only the first failure of a run of retries
+            if open_failures == 0:
+                logger.error(f"Failed to open camera {device}: {e}, retrying")
+            open_failures += 1
+            stop_camera.wait(RETRY_DELAY)
             continue
 
-        if offset + n >= STORAGE_SIZE:
-            offset = 0
-        shm_buf[offset : offset + n] = memoryview(mm)[:n]
-        is_idr = contains_idr(mm, n)
-        dataObj = FrameData(
-            secs=buf.timestamp.secs,
-            usecs=buf.timestamp.usecs,
-            offset=offset,
-            size=n,
-            is_idr=is_idr,
-        )
-        try:
-            send.send(dataObj)
-        except Exception as e:
-            logger.error(f"Failed to put data on pipe: {e}")
-            break
-        offset += n
-        frame_count += 1
+        if open_failures > 0:
+            logger.info(f"Camera reopened after {open_failures} failed attempts")
+            open_failures = 0
 
-        if archive:
-            archive.save_frame(dataObj, memoryview(mm)[:n])
+        # -----------------------------
+        # Capture loop
+        # -----------------------------
+        while not stop_camera.is_set():
+            available = select.select([fd], [], [], 1.0)
+            if not available[0]:
+                logger.warning("No camera frames for 1 second")
+                break
 
-        try:
-            fcntl.ioctl(fd, v4l2.VIDIOC_QBUF, buf)
-        except Exception as e:
-            logger.error(f"Failed to queue buffer: {e}")
-            break
+            buf = v4l2.v4l2_buffer()
+            buf.type = v4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE
+            buf.memory = v4l2.V4L2_MEMORY_MMAP
 
-    # -----------------------------
-    # Stop streaming
-    # -----------------------------
-    fcntl.ioctl(fd, v4l2.VIDIOC_STREAMOFF, buf_type)
-    logger.info("Stream off")
+            # dequeue
+            try:
+                fcntl.ioctl(fd, v4l2.VIDIOC_DQBUF, buf)
+            except Exception as e:
+                logger.error(f"Failed to dequeue buffer: {e}")
+                break
 
-    ctrl = v4l2.v4l2_control()
-    ctrl.id = v4l2.V4L2_CID_EXPOSURE_AUTO
-    ctrl.value = 3  # V4L2_EXPOSURE_MANUAL — restore on exit
-    fcntl.ioctl(fd, v4l2.VIDIOC_S_CTRL, ctrl)
+            mm, _ = buffers[buf.index]
+            n = buf.bytesused
+            if n == 0:
+                logger.info("Empty buffer received")
+                continue
 
-    os.close(fd)
-    send.send(None)
+            if offset + n >= STORAGE_SIZE:
+                offset = 0
+            shm_buf[offset : offset + n] = memoryview(mm)[:n]
+            is_idr = contains_idr(mm, n)
+            dataObj = FrameData(
+                secs=buf.timestamp.secs,
+                usecs=buf.timestamp.usecs,
+                offset=offset,
+                size=n,
+                is_idr=is_idr,
+            )
+            try:
+                send.send(dataObj)
+            except Exception as e:
+                logger.error(f"Failed to put data on pipe: {e}")
+                pipe_ok = False
+                break
+            offset += n
+            frame_count += 1
+
+            if archive:
+                archive.save_frame(dataObj, memoryview(mm)[:n])
+
+            try:
+                fcntl.ioctl(fd, v4l2.VIDIOC_QBUF, buf)
+            except Exception as e:
+                logger.error(f"Failed to queue buffer: {e}")
+                break
+
+        # -----------------------------
+        # Stop streaming
+        # -----------------------------
+        stopping = stop_camera.is_set() or not pipe_ok
+        if not stopping:
+            logStallSnapshot(device)
+        closeCamera(fd, buffers, restore_exposure=stopping)
+        if not stopping:
+            logger.warning(f"Camera stalled, reopening in {RETRY_DELAY} seconds")
+            stop_camera.wait(RETRY_DELAY)
+
+    try:
+        send.send(None)
+    except Exception as e:
+        logger.error(f"Failed to put stop sentinel on pipe: {e}")
     # logger.info(f"Capture process stopped, frames captured: {frame_count}")
 
 
