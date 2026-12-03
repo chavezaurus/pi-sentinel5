@@ -3,13 +3,12 @@
 # Run periodically as root by tailscale-watchdog.timer.
 #
 # Escalation, one step per failed check:
-#   1. no internet       -> reconnect Wi-Fi
+#   1. no internet       -> reset networking (works for Wi-Fi and Ethernet)
 #   2. tailscale unhealthy -> 'tailscale up', then restart tailscaled
 #   3. still failing after MAX_FAILURES checks -> reboot (only if uptime > MIN_UPTIME)
 
 MAX_FAILURES=6          # consecutive failed checks before rebooting (6 x 5 min = 30 min)
 MIN_UPTIME=1800         # never reboot within 30 min of boot (prevents reboot loops)
-WIFI_IF=wlan0
 STATE=/run/tailscale-watchdog.failures   # /run is cleared at boot
 
 log() { echo "$*"; logger -t tailscale-watchdog "$*"; }
@@ -37,10 +36,14 @@ failures=$((failures + 1))
 echo "$failures" > "$STATE"
 
 if ! internet_ok; then
-    log "No internet (failure $failures/$MAX_FAILURES); reconnecting $WIFI_IF"
-    nmcli device disconnect "$WIFI_IF" >/dev/null 2>&1
-    sleep 2
-    nmcli device connect "$WIFI_IF" >/dev/null 2>&1
+    log "No internet (failure $failures/$MAX_FAILURES); resetting networking"
+    if command -v nmcli >/dev/null; then
+        nmcli networking off >/dev/null 2>&1
+        sleep 2
+        nmcli networking on >/dev/null 2>&1
+    else
+        systemctl restart dhcpcd   # older Raspberry Pi OS without NetworkManager
+    fi
 else
     log "Internet OK but Tailscale offline (failure $failures/$MAX_FAILURES); restarting Tailscale"
     if [ $((failures % 2)) -eq 1 ]; then
